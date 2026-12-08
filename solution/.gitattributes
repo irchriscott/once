@@ -1,0 +1,2 @@
+# Shell and Node entry points must keep Unix line endings on every machine.
+* text=auto eol=lf

@@ -1,5 +1,16 @@
 {
-  "name": "never-say-it-twice",
+  "name": "once",
   "version": "0.1.0",
-  "description": "My entry for the Never say it twice challenge."
+  "description": "Say it once. A project memory for Claude Code: keeps what was agreed and why, brings it back only where it belongs, ends it when its time is up, and blocks a rule that keeps being broken.",
+  "author": {
+    "name": "Christian Scott"
+  },
+  "homepage": "https://github.com/irchriscott/once",
+  "repository": "https://github.com/irchriscott/once",
+  "keywords": [
+    "memory",
+    "rules",
+    "hooks",
+    "claude-md"
+  ]
 }
