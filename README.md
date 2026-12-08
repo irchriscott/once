@@ -125,7 +125,7 @@ It reads the project's `.env` files for one purpose: to refuse any text that con
 - **Stale detection is about paths and npm scripts**, not renamed functions.
 - **Capture depends on Claude's judgement.** The hooks make sure it is asked at the right moments; they do not decide what is worth keeping.
 - **The secret check is pattern-based.** It errs on the side of refusing, and Claude then rewrites the line to name where the secret lives.
-- Developed and tested on Windows with Git Bash. A GitHub Actions workflow (`.github/workflows/test.yml`) is set up to run the same tests on Linux, macOS and Windows, but it has not completed a run yet, so the plugin is untested on Linux and macOS.
+- Developed and tested on Windows with Git Bash. A GitHub Actions workflow (`.github/workflows/test.yml`) can run the same tests on Linux, macOS and Windows when started by hand, but it has not completed a run yet, so the plugin is untested on Linux and macOS.
 
 ## Development
 

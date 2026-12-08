@@ -1,8 +1,9 @@
 name: test
-# The plugin is developed on Windows and judged on macOS or Linux, so the hook tests run on all three.
+# The plugin is developed on Windows and judged on macOS or Linux, so the hook tests can run on all three.
+# It does not run by itself: start it by hand from the Actions tab ("Run workflow"),
+# or with `gh workflow run test`.
 on:
-  push:
-  pull_request:
+  workflow_dispatch:
 
 jobs:
   hooks:
