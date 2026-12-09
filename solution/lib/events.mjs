@@ -4,14 +4,15 @@
 //   prompt         bring up records kept for this kind of task; nudge when a message may hold a decision
 //   pre-tool       keep secrets out of instruction files, check new records, remind or block on guarded rules,
 //                  bring up a lesson just before the command it is about
-//   post-tool      after a record is kept, point at older lines it may contradict; notice a fix after a failure
+//   post-tool      file a draft from .once/ into its home; point at older lines it may contradict;
+//                  notice a fix after a failure
 //   tool-failed    note the failed command (by its short name only)
 //   stop           one last check before Claude finishes its turn
 //
 // The hooks decide when; Claude decides what to keep; this code enforces it. No network, no model calls.
 import path from 'node:path';
 import { projectRoot, readText, today, git, toPosix, escapeRe } from './util.mjs';
-import { loadRecords, parseRecord, validateRecord, similarRecord, recordHome, isInstructionPath, retireRecord, setStrength, describeRecord, RULES_DIR, ONCE_DIR } from './records.mjs';
+import { loadRecords, parseRecord, parseDraft, fileDrafts, draftSlug, validateRecord, similarRecord, recordHome, isInstructionPath, retireRecord, setStrength, describeRecord, RULES_DIR, ONCE_DIR, DRAFT_DIR } from './records.mjs';
 import { scan, kinds, sweepStore } from './secrets.mjs';
 import { endedReason, snapshotBaseline } from './probes.mjs';
 import { callTargets, guardHits, lessonHits, afterHits, commandSignature, commandHash, sameTask } from './guards.mjs';
@@ -64,6 +65,44 @@ function retireEnded(ctx, records) {
   return { live, retired };
 }
 
+/** How Claude changes the store. Writes under .claude/ need the person's approval every time, so it never writes there. */
+const HOW = `To add, change or retire a record, write \`${DRAFT_DIR}/<slug>.md\` (the format is in the once:keep skill). once checks it and files it under .claude/ for you. Never write under .claude/ yourself.`;
+
+/** File the drafts waiting in .once/ and say what happened to each. */
+function fileWaiting(ctx, session) {
+  const result = fileDrafts(ctx.root, ctx.env);
+  const notes = [];
+  const notices = [];
+  if (!result.kept.length && !result.retired.length && !result.problems.length) return { notes, notices, waiting: [] };
+  const project = loadProject(ctx.root);
+  for (const k of result.kept) {
+    session.turn.wrote = true;
+    if (!session.turn.kept.includes(k.file)) session.turn.kept.push(k.file);
+    if (!project.baselines[k.rec.slug]) project.baselines[k.rec.slug] = snapshotBaseline(ctx.root);
+    notices.push(`kept: ${k.file}`);
+    const lines = [`[once] ${k.isNew ? 'Kept' : 'Updated'}: ${k.file}. Your draft ${k.draft} was filed there and is gone, which is how it should be. Tell the person in one line what is kept.`];
+    const related = relatedLines(ctx.root, k.rec.rule, { exclude: k.file });
+    if (related.length) {
+      lines.push(
+        `Check these older lines against it. If one now contradicts or repeats it, fix that line in this turn (replace or remove it; never leave both):\n${related.map((r) => `- ${r.file}:${r.line}: ${r.text}`).join('\n')}`,
+      );
+    }
+    notes.push(lines.join('\n'));
+  }
+  for (const r of result.retired) {
+    session.turn.wrote = true;
+    delete project.strikes[r.rec.slug];
+    delete project.baselines[r.rec.slug];
+    notices.push(`retired "${short(r.rec.rule, 60)}" (${short(r.reason, 60)})`);
+    notes.push(`[once] Retired: "${r.rec.rule}" (was ${r.rec.file}). It no longer applies, and ${r.draft} is gone. Tell the person in one line.`);
+  }
+  for (const p of result.problems) {
+    notes.push(`[once] ${p.draft} ${p.gone ? 'did nothing and was removed' : 'is not kept yet'}:\n- ${p.problems.join('\n- ')}${p.gone ? '' : '\nFix the draft and write it again.'}`);
+  }
+  saveProject(ctx.root, project);
+  return { notes, notices, waiting: result.problems.filter((p) => !p.gone) };
+}
+
 const retiredNote = ({ rec, reason }) =>
   `Retired just now, because ${reason}: "${rec.rule}" (was ${rec.file}). It no longer applies. Tell the person in one line.`;
 
@@ -78,9 +117,10 @@ function staleNote(items) {
 
 function sessionStart(input, ctx) {
   pruneSessions(ctx.root, ctx.env);
+  const session = loadSession(ctx.root, ctx.sid, ctx.env);
+  const leftover = fileWaiting(ctx, session); // a draft from a session that ended before it was filed
   const { live, retired } = retireEnded(ctx, loadRecords(ctx.root));
   const stale = findStale(ctx.root, live);
-  const session = loadSession(ctx.root, ctx.sid, ctx.env);
   if (input.source !== 'resume' && input.source !== 'compact') {
     session.surfaced = {};
     session.reminded = {};
@@ -97,15 +137,20 @@ function sessionStart(input, ctx) {
   const lines = [
     `[once] Project memory is on. Today is ${today(ctx.env)}${who ? `, and the person at the keyboard is ${who}` : ''}.`,
     'When the person states a decision, rule, preference or correction about this project (even in passing), or a failure shows how the project really works, keep it with the once:keep skill: one short record per subject, with why, who and when. Give anything temporary an `until:`. If a line on the same subject already exists (CLAUDE.md, .claude/rules, .claude/once), replace it; never add a second one. Never write a secret value.',
+    HOW,
   ];
+  lines.push(...leftover.notes);
   const loaded = live.filter((r) => r.home === 'rules');
   const hooked = live.filter((r) => r.home === 'once');
-  if (loaded.length) lines.push(`Kept in ${RULES_DIR}/ (${loaded.length}): Claude Code loads these itself, always or when a matching file is touched.`);
+  if (loaded.length) {
+    const names = loaded.map((r) => (r.paths.length ? `${r.slug} (for ${r.paths.join(', ')})` : r.slug));
+    lines.push(`Kept in ${RULES_DIR}/: ${names.join('; ')}. Claude Code loads these itself, always or when a matching file is touched.`);
+  }
   if (hooked.length) {
     lines.push(`Kept in ${ONCE_DIR}/ and brought up only at their moment: ${hooked.map((r) => r.slug).join(', ')}.`);
   }
 
-  const notices = [];
+  const notices = [...leftover.notices];
   for (const r of retired) {
     lines.push(`[once] ${retiredNote(r)}`);
     notices.push(`retired "${short(r.rec.rule, 60)}" (${r.reason})`);
@@ -149,7 +194,7 @@ function prompt(input, ctx) {
   if (signal.any) {
     session.turn.signal = signal.strong ? 'strong' : 'weak';
     const nudge = [
-      '[once] This message may hold something to keep. If it states a decision, rule, preference or correction that should outlive this task, keep it with the once:keep skill before you finish; if it only matters for this task, keep nothing.',
+      '[once] This message may hold something to keep. If it states a decision, rule, preference or correction that should outlive this task, keep it with the once:keep skill before you finish; if it only matters for this task, keep nothing and do not mention this note.',
     ];
     const related = relatedLines(ctx.root, text, { limit: 3 });
     if (related.length) {
@@ -159,7 +204,7 @@ function prompt(input, ctx) {
       nudge.push('If a written rule was just broken again, do not restate it: give it a `guard:` with `strength: block`, so once blocks the action next time.');
     }
     if (signal.ended && live.some((r) => r.until.length)) {
-      nudge.push(`If this means the end condition of a kept rule is met, retire that record (delete the file and say so). Rules with an end: ${live.filter((r) => r.until.length).map((r) => r.file).join(', ')}.`);
+      nudge.push(`If this means the end condition of a kept rule is met, retire that record: write ${DRAFT_DIR}/<slug>.md holding the one line 'retire: <reason>', and say so. Rules with an end: ${live.filter((r) => r.until.length).map((r) => r.slug).join(', ')}.`);
     }
     out.push(nudge.join('\n'));
   }
@@ -169,6 +214,9 @@ function prompt(input, ctx) {
 }
 
 // ── pre-tool ─────────────────────────────────────────────────────────────────
+
+/** A shell command that names an instruction file or the store. */
+const STORE_IN_COMMAND = /CLAUDE(\.local)?\.md|\.claude\/(rules|once)|(^|[\s"'=/])\.once\//;
 
 function secretMessage(where, findings) {
   return [
@@ -217,10 +265,20 @@ function preTool(input, ctx) {
     if (fresh.length) return deny(secretMessage(call.file, fresh));
 
     // 2. A new or changed record has to be complete, well-formed and not a duplicate.
+    //    A draft in .once/ is checked as the record it will become.
     const home = recordHome(call.file);
-    if (home && call.resultText != null) {
-      const others = loadRecords(ctx.root).filter((r) => r.file !== call.file);
-      const rec = parseRecord(call.resultText, call.file);
+    const drafted = draftSlug(call.file);
+    const draft = drafted && call.resultText != null ? parseDraft(call.resultText, drafted) : null;
+    if (draft && draft.retire != null) {
+      const names = loadRecords(ctx.root).map((r) => r.slug);
+      if (!names.includes(drafted)) return deny(`once: there is no record named \`${drafted}\` to retire. The records are: ${names.join(', ') || 'none'}.`);
+      if (!draft.retire) return deny('once: say why it ends: `retire: <reason>`.');
+      return null;
+    }
+    if ((home || draft) && call.resultText != null) {
+      const all = loadRecords(ctx.root);
+      const others = draft ? all.filter((r) => r.slug !== drafted) : all.filter((r) => r.file !== call.file);
+      const rec = draft ? draft.record : parseRecord(call.resultText, call.file);
       const problems = validateRecord(rec, { others });
       if (problems.length) {
         return deny(`once: this record is not ready to keep (${call.file}).\n- ${problems.join('\n- ')}\nFix it and write it again. The format is in the once:keep skill.`);
@@ -232,7 +290,7 @@ function preTool(input, ctx) {
         session.checked[call.file] = true;
         saveSession(ctx.root, ctx.sid, session, ctx.env);
         return deny(
-          `once: before this is kept, it looks like the same subject as ${twin.file} ("${twin.rule}").\nIf it is, edit that record instead: one record per subject, and the old line must not stay behind. If it really is a different subject, write this again and it will go through.`,
+          `once: before this is kept, it looks like the same subject as ${twin.file} ("${twin.rule}").\nIf it is, change that record instead, by writing its new text to ${DRAFT_DIR}/${twin.slug}.md: one record per subject, and the old line must not stay behind. If it really is a different subject, write this again and it will go through.`,
         );
       }
     } else if (!home && call.file.endsWith('.md') && (call.file.startsWith(`${RULES_DIR}/`) || call.file.startsWith(`${ONCE_DIR}/`))) {
@@ -240,7 +298,7 @@ function preTool(input, ctx) {
     }
     return null; // the instruction files themselves are never guarded, so a rule can always be changed
   }
-  if (call.kind === 'run' && /CLAUDE(\.local)?\.md|\.claude\/(rules|once)/.test(toPosix(call.command))) {
+  if (call.kind === 'run' && STORE_IN_COMMAND.test(toPosix(call.command))) {
     const found = scan(call.command, ctx.root, ctx.env);
     if (found.length) return deny(secretMessage('an instruction file', found));
   }
@@ -306,7 +364,11 @@ function postTool(input, ctx) {
   const notes = [];
   let notice = null;
 
-  if (call.kind === 'edit' && call.file && isInstructionPath(call.file)) {
+  if (call.kind === 'edit' && call.file && call.file.startsWith(`${DRAFT_DIR}/`)) {
+    const filed = fileWaiting(ctx, session);
+    notes.push(...filed.notes);
+    if (filed.notices.length) notice = `once ${filed.notices.join(' · ')}`;
+  } else if (call.kind === 'edit' && call.file && isInstructionPath(call.file)) {
     session.turn.wrote = true;
     if (!session.turn.kept.includes(call.file)) session.turn.kept.push(call.file);
     const text = recordHome(call.file) ? readText(path.join(ctx.root, call.file)) : null;
@@ -357,9 +419,12 @@ function postTool(input, ctx) {
       if (fresh.length) notes.push(`[once] The code just moved and these instructions still point at the old place. Fix each line now (one small edit):\n${staleNote(fresh)}`);
     }
     // Instruction files touched from the shell skip the checks above, so sweep them afterwards.
-    if (/CLAUDE(\.local)?\.md|\.claude\/(rules|once)/.test(toPosix(call.command))) {
+    if (STORE_IN_COMMAND.test(toPosix(call.command))) {
       session.turn.wrote = true;
       const cleaned = sweepStore(ctx.root, ctx.env);
+      const filed = fileWaiting(ctx, session); // a draft written from the shell
+      notes.push(...filed.notes);
+      if (filed.notices.length) notice = `once ${filed.notices.join(' · ')}`;
       if (cleaned.length) notes.push(`[once] Something that looked like a secret was written to ${cleaned.join(', ')} and has been replaced with [redacted]. Never put a secret value in an instruction file.`);
     }
   }
@@ -421,11 +486,19 @@ function noteFailure(ctx, session, command) {
 
 function stop(input, ctx) {
   const cleaned = sweepStore(ctx.root, ctx.env);
-  const secretNotice = cleaned.length ? { systemMessage: `once: replaced something that looked like a secret in ${cleaned.join(', ')}` } : null;
-  if (input.stop_hook_active) return secretNotice; // already asked once in this turn; never loop
-
   const session = loadSession(ctx.root, ctx.sid, ctx.env);
+  const filed = fileWaiting(ctx, session); // a draft that was written but never filed
+  const said = [];
+  if (cleaned.length) said.push(`replaced something that looked like a secret in ${cleaned.join(', ')}`);
+  said.push(...filed.notices);
+  const secretNotice = said.length ? { systemMessage: `once: ${said.join(' · ')}` } : null;
+  if (input.stop_hook_active) {
+    saveSession(ctx.root, ctx.sid, session, ctx.env);
+    return secretNotice; // already asked once in this turn; never loop
+  }
+
   const asks = [];
+  for (const p of filed.waiting) asks.push(`${p.draft} is not kept yet: ${p.problems.join(' ')} Fix the draft and write it again, or delete it.`);
   const fresh = newStale(ctx, session);
   if (fresh.length) asks.push(`These instructions point at code that moved during this session. Fix each line now (one small edit):\n${staleNote(fresh)}`);
   if (!session.turn.asked && !session.turn.wrote) {

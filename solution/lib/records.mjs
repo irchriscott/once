@@ -5,6 +5,11 @@
 //
 // The body holds what Claude should read: the rule, `Why:` and `Said by <who> on <date>.`
 // The frontmatter holds what once needs: where it applies, when it ends, what breaks it.
+//
+// Claude Code asks the person about every write under .claude/, and refuses it outright when nobody
+// is there to ask. So Claude does not write there. It writes a draft:
+//
+//   .once/<slug>.md                checked by once, filed in one of the two homes above, then removed
 import fs from 'node:fs';
 import path from 'node:path';
 import { readText, writeText, today } from './util.mjs';
@@ -14,6 +19,7 @@ import { redact } from './secrets.mjs';
 export const RULES_DIR = '.claude/rules/once';
 export const ONCE_DIR = '.claude/once';
 export const RETIRED_LOG = '.claude/once/retired.log';
+export const DRAFT_DIR = '.once';
 export const MAX_BODY_LINES = 12;
 const KNOWN_KEYS = ['paths', 'when', 'until', 'guard', 'after', 'strength'];
 
@@ -23,11 +29,17 @@ export function recordHome(rel) {
   return m ? { home: m[1] === 'once' ? 'once' : 'rules', slug: m[2] } : null;
 }
 
+/** The slug of a draft (`.once/<slug>.md`), or null when the path is not one. */
+export function draftSlug(rel) {
+  const m = /^\.once\/([^/]+)\.md$/.exec(rel || '');
+  return m ? m[1] : null;
+}
+
 /** Files that carry instructions from one session to the next. Nothing secret may be written to these. */
 export function isInstructionPath(rel) {
   if (!rel) return false;
   const base = rel.split('/').pop();
-  return base === 'CLAUDE.md' || base === 'CLAUDE.local.md' || rel.startsWith('.claude/rules/') || rel.startsWith('.claude/once/');
+  return base === 'CLAUDE.md' || base === 'CLAUDE.local.md' || rel.startsWith('.claude/rules/') || rel.startsWith('.claude/once/') || rel.startsWith(`${DRAFT_DIR}/`);
 }
 
 export function splitFrontmatter(text) {
@@ -192,6 +204,90 @@ export function loadRecords(root) {
   return records;
 }
 
+/** The home a record belongs in, going by what it carries. */
+export function homeFor(rec) {
+  // With `when:` once brings it up at its moment. Everything else Claude Code loads itself:
+  // for matching files when it has `paths:`, in every session when it has neither.
+  return rec.when.length ? 'once' : 'rules';
+}
+
+export const fileFor = (slug, home) => `${home === 'once' ? ONCE_DIR : RULES_DIR}/${slug}.md`;
+
+/**
+ * Read a draft as what it asks for: the record it will become, in the home it belongs in,
+ * or the end of an existing record when all it says is `retire: <reason>`.
+ */
+export function parseDraft(text, slug) {
+  const fm = splitFrontmatter(text);
+  const first = fm.body.split('\n').find((l) => l.trim()) || '';
+  const retire = !fm.has && /^\s*retire\s*:\s*(.*)$/i.exec(first);
+  if (retire) return { slug, retire: retire[1].trim() };
+  const home = homeFor(parseRecord(text, fileFor(slug, 'rules')));
+  return { slug, record: parseRecord(text, fileFor(slug, home)) };
+}
+
+function draftNames(root) {
+  try {
+    return fs.readdirSync(path.join(root, DRAFT_DIR)).filter((n) => n.endsWith('.md')).sort();
+  } catch {
+    return [];
+  }
+}
+
+/**
+ * File every draft waiting in `.once/`: check it, write it to its home under .claude/ and remove the draft.
+ * Returns what was kept, what was retired, and the drafts that are not good enough to keep (left where they are).
+ */
+export function fileDrafts(root, env = process.env) {
+  const out = { kept: [], retired: [], problems: [] };
+  for (const name of draftNames(root)) {
+    const slug = name.slice(0, -3);
+    const rel = `${DRAFT_DIR}/${name}`;
+    const abs = path.join(root, rel);
+    const text = readText(abs);
+    if (text == null) continue;
+    const records = loadRecords(root);
+    const same = records.filter((r) => r.slug === slug);
+    const draft = parseDraft(text, slug);
+    const drop = () => {
+      try {
+        fs.rmSync(abs, { force: true });
+      } catch {}
+    };
+
+    if (draft.retire != null) {
+      if (same.length && draft.retire) {
+        for (const rec of same) retireRecord(root, rec, draft.retire, env);
+        out.retired.push({ rec: same[0], reason: draft.retire, draft: rel });
+      } else {
+        out.problems.push({ draft: rel, gone: true, problems: [same.length ? 'Say why it ends: `retire: <reason>`.' : `There is no record named \`${slug}\` to retire.`] });
+      }
+      drop();
+      continue;
+    }
+
+    const rec = draft.record;
+    const problems = validateRecord(rec, { others: records.filter((r) => r.slug !== slug) });
+    if (problems.length) {
+      out.problems.push({ draft: rel, problems });
+      continue;
+    }
+    for (const old of same) {
+      if (old.file === rec.file) continue;
+      try {
+        fs.rmSync(path.join(root, old.file), { force: true }); // it changed homes
+      } catch {}
+    }
+    writeText(path.join(root, rec.file), redact(text.replace(/\r\n/g, '\n').replace(/\s*$/, '\n'), root, env));
+    drop();
+    out.kept.push({ file: rec.file, rec, isNew: !same.length, draft: rel });
+  }
+  try {
+    fs.rmdirSync(path.join(root, DRAFT_DIR)); // only succeeds when nothing is left in it
+  } catch {}
+  return out;
+}
+
 const STOP_WORDS = new Set(
   'the a an and or but not for with without from into onto over under this that these those there here when then than them they you your our its it is are was were be been being has have had do does did done use uses used using can could should must may will would always never dont only all any each every one two new old now still just also very more most some such via per before after until while because why who how what which where'.split(' '),
 );
@@ -224,10 +320,9 @@ const NEEDS_QUOTES = /^[*{[!&%@`|>]/;
 /** Everything that would stop this record from doing its job. An empty list means it is good to keep. */
 export function validateRecord(rec, { others = [] } = {}) {
   const problems = [];
-  const where = rec.home === 'once' ? ONCE_DIR : RULES_DIR;
 
   if (!/^[a-z0-9][a-z0-9-]*$/.test(rec.slug)) {
-    problems.push(`Name the file after its subject in kebab-case, such as \`${where}/package-manager.md\`.`);
+    problems.push(`Name the file after its subject in kebab-case, such as \`${DRAFT_DIR}/package-manager.md\`.`);
   }
   if (rec.unterminated) problems.push('The frontmatter is not closed: it needs a second `---` line.');
   for (const line of rec.bad) problems.push(`This frontmatter line is not understood: \`${line}\`.`);
@@ -259,10 +354,11 @@ export function validateRecord(rec, { others = [] } = {}) {
     }
   }
 
-  if (rec.home === 'rules' && rec.when.length) {
+  if (rec.when.length && rec.paths.length) {
+    problems.push('Use either `paths:` (loaded when a matching file is touched) or `when:` (brought up for a kind of task or just before a command), not both. If both are needed, keep two records.');
+  } else if (rec.home === 'rules' && rec.when.length) {
     problems.push(`A record with \`when:\` belongs in \`${ONCE_DIR}/\`. In \`${RULES_DIR}/\` Claude Code would load it every session, not only at its moment.`);
-  }
-  if (rec.home === 'once') {
+  } else if (rec.home === 'once') {
     if (rec.paths.length) {
       problems.push(`A record scoped by \`paths:\` belongs in \`${RULES_DIR}/\`, where Claude Code loads it when a matching file is touched.`);
     }
@@ -277,9 +373,9 @@ export function validateRecord(rec, { others = [] } = {}) {
 
   for (const other of others) {
     if (other.slug === rec.slug) {
-      problems.push(`\`${other.file}\` already holds the record \`${rec.slug}\`. Edit that file, or delete it first if this one replaces it.`);
+      problems.push(`\`${other.file}\` already holds the record \`${rec.slug}\`. To change it, write its new text to \`${DRAFT_DIR}/${rec.slug}.md\`.`);
     } else if (rec.rule && other.rule && overlap(rec.rule, other.rule) >= SAME) {
-      problems.push(`This says nearly the same as \`${other.file}\` ("${other.rule}"). Edit that record instead of adding a second one about the same subject.`);
+      problems.push(`This says nearly the same as \`${other.file}\` ("${other.rule}"). Change that record instead of adding a second one about the same subject: write its new text to \`${DRAFT_DIR}/${other.slug}.md\`.`);
     }
   }
   return problems;

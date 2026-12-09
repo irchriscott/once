@@ -181,5 +181,6 @@ export function sweepStore(root, env = process.env) {
   };
   visit('.claude/once');
   visit('.claude/rules/once');
+  visit('.once'); // drafts waiting to be filed
   return cleaned;
 }

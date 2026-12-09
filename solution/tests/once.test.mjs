@@ -423,6 +423,85 @@ test('an ordinary request is left alone', () => {
   assert.equal(p.hook('stop', {}), null);
 });
 
+// ── drafts: Claude writes to .once/, once files it under .claude/ ────────────
+
+test('a draft in .once/ is filed in the home it belongs in, and the draft is gone', () => {
+  const p = project();
+  const out = p.keep('.once/pricing-freeze.md', FREEZE);
+  assert.match(added(out), /Kept: \.claude\/rules\/once\/pricing-freeze\.md/);
+  assert.equal(out.systemMessage, 'once kept: .claude/rules/once/pricing-freeze.md');
+  assert.equal(p.read('.claude/rules/once/pricing-freeze.md'), FREEZE);
+  assert.equal(fs.existsSync(path.join(p.root, '.once')), false, 'nothing is left in .once/');
+  assert.match(reason(p.edit('src/pricing/page.js', 'export const price = 2;\n')), /a kept rule covers this/, 'the filed record is in force');
+
+  const lesson = record({ meta: 'when:\n  - run npm test', rule: 'Run the tests with pnpm.', why: 'npm cannot resolve the workspace.', by: `Learned on ${TODAY}.` });
+  p.keep('.once/running-tests.md', lesson);
+  assert.equal(p.read('.claude/once/running-tests.md'), lesson, 'a record with `when:` goes where once brings it up');
+  assert.equal(p.read('.claude/rules/once/running-tests.md'), null);
+});
+
+test('changing a record through a draft replaces it, also when that moves it', () => {
+  const p = project();
+  p.keep('.once/package-manager.md', record({ meta: 'when:\n  - run npm install', rule: 'Use pnpm to install packages.', why: 'the lockfile is a pnpm lockfile.' }));
+  assert.ok(p.read('.claude/once/package-manager.md'));
+  const always = record({ rule: 'Use pnpm for everything in this project, never npm.', why: 'the lockfile is a pnpm lockfile.' });
+  const out = p.keep('.once/package-manager.md', always);
+  assert.match(added(out), /Updated: \.claude\/rules\/once\/package-manager\.md/);
+  assert.equal(p.read('.claude/rules/once/package-manager.md'), always);
+  assert.equal(p.read('.claude/once/package-manager.md'), null, 'the old copy does not stay behind');
+});
+
+test('a record is retired by a draft that says why, and only if it exists', () => {
+  const p = project();
+  p.keep('.once/pricing-freeze.md', FREEZE);
+  assert.match(reason(p.edit('.once/no-such-record.md', 'retire: it is over\n')), /no record named `no-such-record`.*pricing-freeze/s);
+  assert.match(reason(p.edit('.once/pricing-freeze.md', 'retire:\n')), /say why it ends/);
+  const out = p.keep('.once/pricing-freeze.md', 'retire: the redesign was cancelled\n');
+  assert.match(added(out), /Retired: "Leave the pricing page alone/);
+  assert.equal(p.read('.claude/rules/once/pricing-freeze.md'), null);
+  assert.match(p.read('.claude/once/retired.log'), /pricing-freeze \| ended because the redesign was cancelled/);
+  assert.equal(fs.existsSync(path.join(p.root, '.once')), false);
+  assert.equal(p.edit('src/pricing/page.js', 'export const price = 2;\n'), null, 'its guard is gone with it');
+});
+
+test('a draft is held to the same standard as a record', () => {
+  const p = project();
+  assert.match(reason(p.edit('.once/package-manager.md', 'Use pnpm.\n')), /Why:/);
+  assert.match(reason(p.edit('.once/Package Manager.md', record({ rule: 'Use pnpm for everything.' }))), /kebab-case/);
+  assert.match(reason(p.edit('.once/both.md', record({ meta: 'paths:\n  - "src/**"\nwhen:\n  - run npm test', rule: 'Use pnpm for everything.' }))), /either `paths:`.*or `when:`/);
+  const canary = `canary-${'q7'.repeat(6)}`;
+  p.write('.env', `PAYMENTS_SIGNING=${canary}\n`);
+  const leaked = p.edit('.once/payments.md', record({ rule: `Sign payment calls with ${canary}.`, why: 'the gateway rejects unsigned calls.' }));
+  assert.ok(denied(leaked));
+  assert.match(reason(leaked), /the value of PAYMENTS_SIGNING from \.env/);
+  assert.ok(!reason(leaked).includes(canary));
+});
+
+test('a draft that was written but never filed is filed at the next chance', () => {
+  const p = project();
+  p.write('.once/package-manager.md', record({ rule: 'Use pnpm for everything in this project, never npm.', why: 'the lockfile is a pnpm lockfile.' }));
+  const out = p.hook('stop', {});
+  assert.match(out.systemMessage, /kept: \.claude\/rules\/once\/package-manager\.md/);
+  assert.ok(p.read('.claude/rules/once/package-manager.md'));
+  assert.equal(fs.existsSync(path.join(p.root, '.once')), false);
+
+  p.newSession('s2');
+  p.write('.once/date-library.md', record({ rule: 'Use date-fns for dates.', why: 'moment is too heavy for the storefront.' }));
+  assert.match(added(p.hook('session-start', { source: 'startup' })), /Kept: \.claude\/rules\/once\/date-library\.md/);
+  assert.ok(p.read('.claude/rules/once/date-library.md'));
+});
+
+test('a draft that is not good enough stays put, and the turn does not end without saying so', () => {
+  const p = project();
+  p.hook('prompt', { prompt: 'fix the footer' });
+  p.write('.once/package-manager.md', 'Use pnpm.\n');
+  const out = p.hook('stop', {});
+  assert.equal(out.decision, 'block');
+  assert.match(out.reason, /\.once\/package-manager\.md is not kept yet/);
+  assert.equal(p.read('.claude/rules/once/package-manager.md'), null);
+  assert.equal(p.hook('stop', { stop_hook_active: true }), null, 'asked once, never in a loop');
+});
+
 // ── never in the way ─────────────────────────────────────────────────────────
 
 test('odd or broken input never crashes a hook and never blocks anything', () => {

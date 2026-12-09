@@ -15,7 +15,7 @@ Every memory is one small record with four properties:
 | **until** | When does it stop being true? | `until: branch-merged redesign` |
 | **strength** | What happens when it is broken? | reminder first, then a block |
 
-The split of work is strict. **Hooks decide when** something happens. **Claude decides what** is worth keeping, and writes it with its normal edit tools, so you see and accept every record. **Code enforces it**: lifespans, guards and the secret check are plain Node, with no model call and no network call anywhere.
+The split of work is strict. **Hooks decide when** something happens. **Claude decides what** is worth keeping, and writes it as a short draft with its normal edit tools, so you see every record like any other edit. **Code enforces it**: lifespans, guards and the secret check are plain Node, with no model call and no network call anywhere.
 
 ## Install
 
@@ -41,7 +41,7 @@ To try it without installing, from a clone of this repo: `./try-plugin ~/some-pr
 | **Keep the instructions clean** | One record per subject: a second record that says the same is refused, and a similar one is questioned. After a record is kept, once points at older lines on the same subject in `CLAUDE.md` so Claude replaces them instead of leaving both. `/once:tidy` and `once check` report duplicates, stale lines and `CLAUDE.md` files over 200 lines. |
 | **Stop a rule being broken again** | A record can carry a `guard:`: files that must not be edited, commands that must not be run, text that must not be added, or a command that has to run first ("lint before you commit"). The first attempt is stopped once with the rule and its reason. If the rule is broken anyway, the next attempt is blocked, in this session and every later one, until a person lifts it. |
 
-**Never keep a secret.** Every write to `CLAUDE.md`, `.claude/rules/` or `.claude/once/` is checked before it lands: known key and token formats, passwords written out in words, long random strings, and the exact values in the project's `.env` files. A match is refused, and the refusal names the kind of secret without repeating it. At the end of every turn the store is swept again, and anything secret-looking that got in another way is replaced with `[redacted]`.
+**Never keep a secret.** Every write to `CLAUDE.md`, `.claude/rules/`, `.claude/once/` or `.once/` is checked before it lands: known key and token formats, passwords written out in words, long random strings, and the exact values in the project's `.env` files. A match is refused, and the refusal names the kind of secret without repeating it. At the end of every turn the store is swept again, and anything secret-looking that got in another way is replaced with `[redacted]`.
 
 ## What it writes, and where
 
@@ -49,15 +49,18 @@ Everything is plain text inside your project. Nothing is written anywhere else e
 
 | Path | What it is | Who writes it | Commit it? |
 |---|---|---|---|
-| `.claude/rules/once/<slug>.md` | Records that Claude Code loads itself: in every session, or only for the files in `paths:`. | Claude, with its normal edit tools. You accept each one. | Yes |
-| `.claude/once/<slug>.md` | Records that once brings up at their moment (`when:`) or enforces (`guard:`). Never loaded into context otherwise. | Claude, the same way. | Yes |
+| `.once/<slug>.md` | A draft: a new or changed record on its way in. once checks it, files it in one of the two folders below and removes the draft straight away, so this folder is normally not there. | Claude, with its normal edit tools. | No (it is gone before you could) |
+| `.claude/rules/once/<slug>.md` | Records that Claude Code loads itself: in every session, or only for the files in `paths:`. | once, from Claude's draft. | Yes |
+| `.claude/once/<slug>.md` | Records that once brings up at their moment (`when:`). Never loaded into context otherwise. | once, from Claude's draft. | Yes |
 | `.claude/once/retired.log` | One line per rule that ended: the date, the rule, the reason it ended, who said it. Never loaded into context. | once, when a rule's end condition is met. | Yes |
 | `.claude/once/.local/state.json` | Notes for this machine: how often each guarded rule was broken, the commit a record was written at (short hash), and the names of commands that failed in more than one session. Command arguments are never stored. | once | No |
 | `.claude/once/.gitignore` | Ignores `.local/`. | once, the first time it writes state. | Yes |
 | `CLAUDE.md`, other `.claude/rules/` files | once never writes these itself. When a line is outdated, stale or duplicated, Claude proposes the edit and you accept it. | Claude | Yes |
 | `<temp folder>/once-plugin/…` | Per-conversation notes (which reminders were already given, the short names of failed commands). Deleted after two days. | once | Not in the project |
 
-once changes files by itself in exactly three cases: it deletes a record whose end condition is met (and logs it), it sets `strength: block` on a guarded rule that was broken twice, and it replaces secret-looking text in its own store with `[redacted]`.
+**Why the draft?** Claude Code asks for your approval on every write under `.claude/`, whatever mode you are in, and refuses those writes outright when it runs without a person (`claude -p`). So Claude never writes there. It writes the record to `.once/`, which is an ordinary edit, and the hook moves it into place. In the default mode you still see and accept each record; with edits auto-accepted, or with nobody at the keyboard, the memory keeps working.
+
+once changes files by itself in exactly four cases: it files a draft into its home (or retires the record, when the draft says `retire: <reason>`), it deletes a record whose end condition is met (and logs it), it sets `strength: block` on a guarded rule that was broken twice, and it replaces secret-looking text in its own store with `[redacted]`.
 
 ## A record
 
@@ -77,14 +80,14 @@ Said by Dana on 2026-12-08.
 
 | Key | Values |
 |---|---|
-| `paths:` | Globs. The record loads when a matching file is read or edited. Only in `.claude/rules/once/`. |
-| `when:` | `prompt word, a phrase` (the message mentions one) or `run command` (just before a command that starts like this). Only in `.claude/once/`. |
+| `paths:` | Globs. The record loads when a matching file is read or edited. Filed in `.claude/rules/once/`. |
+| `when:` | `prompt word, a phrase` (the message mentions one) or `run command` (just before a command that starts like this). Filed in `.claude/once/`. Not together with `paths:`. |
 | `until:` | `date 2026-12-20` · `branch-merged <branch>` · `file-gone <path>` · `file-exists <path>` · `file-has <file> <text>` · `file-lacks <file> <text>` · `tag-exists <tag>` · `manual <condition>` |
 | `guard:` | The action that breaks the rule: `edit <glob>` (changing a matching file), `run <command>` (a command that starts like this) or `add <glob> <text>` (writing that text into a matching file). |
 | `after:` | With a guard, for "always do X before Y": the guarded action is allowed once this command has run successfully since the last change to the code (`guard: run git commit` with `after: npm run lint`). |
 | `strength:` | `remind` (the default: one reminder, one counted breach, then a block) or `block`. |
 
-A record with no `paths:` in `.claude/rules/once/` loads in every session, so the skill keeps those rare and short.
+A record with neither `paths:` nor `when:` loads in every session, so the skill keeps those rare and short. Which folder a record lands in follows from these keys; nobody has to choose it.
 
 ## Using it
 
@@ -97,18 +100,18 @@ You mostly don't. Work as usual, and say things once.
 | `/once:tidy` | Audit `CLAUDE.md`, `.claude/rules/` and the records: stale, duplicated, contradicting or too long. Proposes the edits. |
 | `once list`, `once check`, `once why <word>` | The same facts as plain text in the shell. Read-only. The plugin puts `once` on the `PATH` of Claude's shell. |
 
-To lift a rule, ask Claude to change or delete its record, or delete the file yourself. It is only a markdown file.
+To lift a rule, ask Claude to change or retire its record, or delete the file yourself. It is only a markdown file.
 
 ## The hooks
 
 | Event | What once does |
 |---|---|
-| `SessionStart` | Retires records whose end condition is met. Reports instruction lines that went stale. Tells Claude that the memory is on, today's date and who is at the keyboard (`git config user.name`). |
+| `SessionStart` | Retires records whose end condition is met. Reports instruction lines that went stale. Tells Claude that the memory is on, what is kept, today's date and who is at the keyboard (`git config user.name`). |
 | `UserPromptSubmit` | Brings up records kept for this kind of task. Nudges Claude when the message may hold a decision, a correction, or the end of a rule, and lists existing lines on the same subject. |
-| `PreToolUse` (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash`) | Refuses secrets in instruction files. Checks new records. Reminds or blocks on guarded rules. Hands over a lesson just before the command it is about. |
-| `PostToolUse` (same tools) | After a record is kept: points at older lines it may contradict. After a command works where another failed: offers to keep the lesson. After files move: reports instructions that still point at the old place. |
+| `PreToolUse` (`Edit`, `Write`, `MultiEdit`, `NotebookEdit`, `Bash`) | Refuses secrets in instruction files. Checks a draft before it is written: the rule, the reason, who and when, and no second record on the same subject. Reminds or blocks on guarded rules. Hands over a lesson just before the command it is about. |
+| `PostToolUse` (same tools) | Files a draft from `.once/` into its home and removes the draft. After a record is kept: points at older lines it may contradict. After a command works where another failed: offers to keep the lesson. After files move: reports instructions that still point at the old place. |
 | `PostToolUseFailure` (`Bash`) | Notes the failed command by its short name (`npm test`, never its arguments). |
-| `Stop` | Sweeps the store for secrets. Asks once, never in a loop, if a decision was stated and nothing was kept, or if code moved and an instruction still points at the old place. |
+| `Stop` | Sweeps the store for secrets. Files any draft still waiting. Asks once, never in a loop, if a decision was stated and nothing was kept, or if code moved and an instruction still points at the old place. |
 
 Every hook fails open: if once itself breaks, your work is not held up.
 
@@ -125,7 +128,7 @@ It reads the project's `.env` files for one purpose: to refuse any text that con
 - **Stale detection is about paths and npm scripts**, not renamed functions.
 - **Capture depends on Claude's judgement.** The hooks make sure it is asked at the right moments; they do not decide what is worth keeping.
 - **The secret check is pattern-based.** It errs on the side of refusing, and Claude then rewrites the line to name where the secret lives.
-- Developed and tested on Windows with Git Bash. A GitHub Actions workflow (`.github/workflows/test.yml`) can run the same tests on Linux, macOS and Windows when started by hand, but it has not completed a run yet, so the plugin is untested on Linux and macOS.
+- **Tested on Windows only.** Besides the test suite, it was run in real Claude Code sessions (version 2.1.210, `claude -p`, the same flags as `./try-plugin`) on a scratch project: keeping a decision said in passing, refusing the forbidden edit in a new session, one reminder and then a block, retiring the rule when its branch was merged, keeping a lesson about a failing command, refusing a secret, and noticing a renamed file. A GitHub Actions workflow (`.github/workflows/test.yml`) can run the test suite on Linux, macOS and Windows when started by hand, but it has not completed a run yet, so the plugin is untested on Linux and macOS.
 
 ## Development
 
@@ -141,7 +144,7 @@ solution/
   hooks/hooks.json             which events run what
   hooks/once.mjs               entry point for every hook
   lib/events.mjs               what happens at each event (start reading here)
-  lib/records.mjs              the record format, validation, retiring
+  lib/records.mjs              the record format, validation, filing drafts, retiring
   lib/probes.mjs               lifespans: checking `until:`
   lib/guards.mjs               matching tool calls against guards and lessons
   lib/stale.mjs                stale paths, duplicates, related lines

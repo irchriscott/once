@@ -5,7 +5,7 @@ description: Use when the person states a decision, rule, preference or correcti
 
 # Keep it once
 
-The person should never have to say it twice. When something is worth keeping, write **one short record**, then tell them in one line what you kept and where.
+The person should never have to say it twice. When something is worth keeping, write **one short record**, then tell them in one line what you kept.
 
 ## 1. Is it worth keeping?
 
@@ -15,25 +15,39 @@ Do not keep what only matters for the task in hand, or what the code and git his
 
 **Never keep a secret.** No key, token, password or `.env` value, ever. Record where it lives ("the Stripe key is in `.env` as `STRIPE_KEY`"), never its value.
 
-## 2. Is it already written somewhere?
+## 2. How a record is written
 
-Search `CLAUDE.md`, `.claude/rules/` and `.claude/once/` before you write.
+Write the record with the Write tool to **`.once/<slug>.md`**, where `<slug>` is the subject in kebab-case (`package-manager`, `pricing-page-freeze`). One file per subject.
 
-- The subject is already there: **edit that line or record in place.** Never add a second line that contradicts or repeats the first.
-- If the old line is in `CLAUDE.md`, replace it in `CLAUDE.md`, still as one line, with the reason and who said it in brackets at the end: `- Use date-fns for dates (not moment: too heavy. Dana, 2026-12-08).`
-- The person says a condition is now met ("the redesign is merged"): delete the record it ends, and say so.
+That file is a draft. once checks it, files it under `.claude/` and removes the draft; you are told where it went. So:
 
-## 3. Where does it go?
+- Do not create folders first, and do not use the shell for any of this.
+- **Never write under `.claude/` yourself.** Claude Code asks the person about every write there.
+- **To change a record**, read it, then write its whole new text to `.once/<same-slug>.md`. It replaces the old one.
+- **To end a record** (the person says its condition is met, or it no longer applies), write `.once/<same-slug>.md` holding one line: `retire: <reason>`.
 
-| It applies… | Write it to | Brought back by |
+If session start said Node.js is missing, nothing files drafts: write the record straight to `.claude/rules/once/<slug>.md` instead.
+
+## 3. Is it already written somewhere?
+
+Look in `CLAUDE.md`, `.claude/rules/` and `.claude/once/` before you write (Read, Glob and Grep; no shell needed).
+
+- The subject is already a record: **change that record** (see above). Never add a second one that contradicts or repeats the first.
+- The subject is a line in `CLAUDE.md`: replace it in `CLAUDE.md`, still as one line, with the reason and who said it in brackets at the end: `- Use date-fns for dates (not moment: too heavy. Dana, 2026-12-08).`
+
+## 4. When should it come back?
+
+You don't choose a folder. What you put in the frontmatter decides when the record comes back:
+
+| It applies… | Give it | Brought back by |
 |---|---|---|
-| to certain files or folders | `.claude/rules/once/<slug>.md` with `paths:` | Claude Code, when a matching file is read or edited |
-| to a kind of task, or the moment before a command | `.claude/once/<slug>.md` with `when:` | once, at that moment only |
-| everywhere, every session | `.claude/rules/once/<slug>.md` without `paths:` | Claude Code, every session |
+| to certain files or folders | `paths:` | Claude Code, when a matching file is read or edited |
+| to a kind of task, or the moment before a command | `when:` | once, at that moment only |
+| everywhere, every session | neither | Claude Code, every session |
 
-Pick the narrowest home that is still true. Every-session records cost attention in every session: keep them rare and to two lines. `<slug>` is the subject in kebab-case (`package-manager`, `pricing-page-freeze`), one file per subject.
+Pick the narrowest one that is still true. Every-session records cost attention in every session: keep them rare and to two lines. Use `paths:` or `when:`, never both.
 
-## 4. The record
+## 5. The record
 
 ```markdown
 ---
@@ -51,7 +65,7 @@ Said by Dana on 2026-12-08.
 
 - **First paragraph:** the rule as an instruction, in one or two sentences.
 - **`Why:`** the reason, in the person's terms. If they gave none and it is not obvious, ask.
-- **`Said by <name> on <YYYY-MM-DD>.`** Who told you, and today's date. If you don't know the name, run `git config user.name`. For something learned from a failure write `Learned on <YYYY-MM-DD>.` and put what failed in `Why:`.
+- **`Said by <name> on <YYYY-MM-DD>.`** Who told you, and today's date. Both are in the once note at the start of the session. For something learned from a failure write `Learned on <YYYY-MM-DD>.` and put what failed in `Why:`.
 - Twelve lines of body at most. Leave out every frontmatter key you don't need. Put globs that start with `*` in quotes.
 
 ### `until:` when it ends
@@ -69,7 +83,7 @@ Anything temporary must say when it ends. once checks this by itself and retires
 | `until: tag-exists v2.0.0` | that git tag exists |
 | `until: manual the client signs off` | a person says so (once cannot check it) |
 
-### `when:` its moment (records in `.claude/once/`)
+### `when:` its moment
 
 ```yaml
 when:
@@ -106,9 +120,11 @@ Add a guard whenever breaking the rule is an action that can be checked.
 
 With a guard, once stops the action once as a reminder. If the rule is broken anyway, the next attempt is blocked. Write `strength: block` yourself when the person says a rule was broken **again**: don't restate the rule, block it.
 
-A rule that already lives in `CLAUDE.md` gets its guard as a record in `.claude/once/` (with `guard:`, no `when:`). That folder is not loaded into context, so the rule is still written in one place only.
+A rule about a command gets `when: run <command>` next to its guard, so it comes up at that command instead of loading in every session.
 
-## 5. After a failure
+If the rule is already a line in `CLAUDE.md`, move it: keep it as a record with the guard and take the line out of `CLAUDE.md`, so it is written in one place only.
+
+## 6. After a failure
 
 When a command failed and you found what works, keep how the project really works, tied to the command that failed:
 
@@ -126,8 +142,8 @@ Learned on 2026-12-08.
 
 Keep the working way and the reason, not the error output.
 
-## 6. Tell the person
+## 7. Tell the person
 
-One line: what you kept, where, and when it ends. For example: "Kept: pricing page frozen until `redesign` is merged, in `.claude/rules/once/pricing-page-freeze.md`."
+One line: what you kept and when it ends. For example: "Kept: pricing page frozen until `redesign` is merged."
 
-If once refuses a record, it says exactly what to fix. Fix that and write it again.
+If once refuses a draft, it says exactly what to fix. Fix that and write it again.

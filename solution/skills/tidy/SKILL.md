@@ -22,12 +22,14 @@ Then read the flagged files in full. A tool can find a moved path; only reading 
 | A line that points at a path or script that moved | Fix the path in place. |
 | Two lines that say the same | Keep the better one, where it belongs. Delete the other. |
 | Two lines that contradict | Ask the person which is true if the newer one is not obvious. Keep one. |
-| A rule about certain files, sitting in `CLAUDE.md` | Move it to `.claude/rules/once/<slug>.md` with `paths:` and delete the line. See the once:keep skill for the format. |
+| A rule about certain files, sitting in `CLAUDE.md` | Move it into a record with `paths:` and delete the line. See the once:keep skill for the format. |
 | A temporary remark that became permanent | Give it an `until:`, or delete it if its time has passed. |
 | Something the code, a linter or a config file already says | Delete it. |
 | A line that would cause no mistake if it were gone | Delete it. |
 
 Never move a line to a new place and leave the old one behind.
+
+Lines in `CLAUDE.md` you edit in place. Records under `.claude/` you never edit directly: to add, change or end one, write `.once/<slug>.md` as the once:keep skill describes, and once files it.
 
 ## 3. Propose, then edit
 
