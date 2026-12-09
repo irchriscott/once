@@ -116,6 +116,16 @@ guard:
 after: npm run lint
 ```
 
+For "only change Y after X was changed" (two files that have to stay in step), guard Y and name X in `after: edit`:
+
+```yaml
+guard:
+  - edit src/api/client.ts
+after: edit api/schema.json refunds
+```
+
+Y is then allowed once X has been changed: in this conversation, in the uncommitted work, or in a commit newer than Y's last one. The text after the glob is optional. With it, only a change on a line that mentions that text counts (`refunds` above); several texts, separated by commas, are all needed. Such a rule stays for good, so it needs no `until:`.
+
 Add a guard whenever breaking the rule is an action that can be checked.
 
 With a guard, once stops the action once as a reminder. If the rule is broken anyway, the next attempt is blocked. Write `strength: block` yourself when the person says a rule was broken **again**: don't restate the rule, block it.

@@ -30,6 +30,8 @@ export function loadSession(root, sessionId, env = process.env) {
     checked: {}, // new records already asked "is this the same subject as…?"
     flagged: {}, // commands already reported as failing session after session
     done: {}, // when a command some rule was waiting for last ran (`after:`)
+    changed: {}, // per record: the files (and texts in them) some rule was waiting for that were changed (`after: edit`)
+    pending: {}, // per file: what the edit that is under way will settle, once it has gone through
     lastEdit: 0, // when the code was last changed
     failures: [], // commands that failed: { signature, hash, nudged }
     staleKnown: [], // stale references already reported

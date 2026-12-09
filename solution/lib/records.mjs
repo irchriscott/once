@@ -14,6 +14,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { readText, writeText, today } from './util.mjs';
 import { parseProbe } from './probes.mjs';
+import { parseAfterEdit, isAfterEdit } from './changed.mjs';
 import { redact } from './secrets.mjs';
 
 export const RULES_DIR = '.claude/rules/once';
@@ -159,6 +160,7 @@ export function parseRecord(text, file) {
   const why = /^why\s*:\s*(.+)$/im.exec(fields);
   const said = /^said by\s+(.+?)\s+on\s+(\d{4}-\d{2}-\d{2})\b/im.exec(fields);
   const learned = /^learned\s+on\s+(\d{4}-\d{2}-\d{2})\b/im.exec(fields);
+  const afters = asList(meta.after).map((a) => String(a).trim()).filter(Boolean);
 
   return {
     file,
@@ -180,7 +182,9 @@ export function parseRecord(text, file) {
     until: asList(meta.until).map(parseProbe),
     guard: asList(meta.guard).map(parseGuard),
     // `after:` a command that makes the guarded action fine once it has run (lint before commit)
-    after: asList(meta.after).map((a) => String(a).replace(/^run\b:?\s+/i, '').trim()).filter(Boolean),
+    after: afters.filter((a) => !isAfterEdit(a)).map((a) => a.replace(/^run\b:?\s+/i, '').trim()).filter(Boolean),
+    // `after: edit <glob> [text, …]`: another file that has to be changed first (files that must stay in step)
+    afterEdit: afters.filter(isAfterEdit).map(parseAfterEdit),
     strength: String(meta.strength || 'remind').toLowerCase(),
   };
 }
@@ -339,10 +343,10 @@ export function validateRecord(rec, { others = [] } = {}) {
   const bodyLines = rec.body.split('\n').filter((l) => l.trim()).length;
   if (bodyLines > MAX_BODY_LINES) problems.push(`The body is ${bodyLines} lines; keep a record to ${MAX_BODY_LINES} or fewer.`);
 
-  for (const item of [...rec.when, ...rec.until, ...rec.guard]) if (item.error) problems.push(item.error);
+  for (const item of [...rec.when, ...rec.until, ...rec.guard, ...rec.afterEdit]) if (item.error) problems.push(item.error);
   if (!['remind', 'block'].includes(rec.strength)) problems.push('`strength:` is either `remind` or `block`.');
   if (rec.meta.strength && !rec.guard.length) problems.push('`strength:` only means something together with a `guard:`.');
-  if (rec.after.length && !rec.guard.length) problems.push('`after:` only means something together with a `guard:` (the action that needs it first).');
+  if ((rec.after.length || rec.afterEdit.length) && !rec.guard.length) problems.push('`after:` only means something together with a `guard:` (the action that needs it first).');
 
   // Claude Code reads these files as YAML too, so every value has to be valid YAML.
   for (const [key, values] of Object.entries(rec.written)) {
@@ -367,7 +371,7 @@ export function validateRecord(rec, { others = [] } = {}) {
     }
   }
 
-  if (/\b(until|for now|temporar(y|ily)|this (week|sprint|month)|today|tomorrow|for the moment)\b/i.test(rec.rule) && !rec.until.length) {
+  if (/\b(until|for now|temporar(y|ily)|this (week|sprint|month)|today|tomorrow|for the moment)\b/i.test(rec.rule) && !rec.until.length && !rec.afterEdit.length) {
     problems.push('This sounds temporary. Add `until:` so it ends by itself (`until: manual <condition>` when nothing can check it).');
   }
 

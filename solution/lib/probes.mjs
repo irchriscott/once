@@ -52,6 +52,15 @@ export function snapshotBaseline(root) {
   return base;
 }
 
+/** Is every file the branch changed the same in the target as on the branch? Then its work landed there, as one squashed commit. */
+function squashedInto(root, tip, target) {
+  const fork = git(root, ['merge-base', tip, target]).out;
+  if (!fork || fork === tip) return false; // no work of its own
+  const files = git(root, ['diff', '--name-only', '-z', fork, tip]).out.split('\0').filter(Boolean);
+  if (!files.length || files.length > 300) return false;
+  return git(root, ['diff', '--quiet', tip, target, '--', ...files]).ok;
+}
+
 function branchMerged(root, name, rec, baseline = {}) {
   const def = defaultBranch(root);
   const current = git(root, ['rev-parse', '--abbrev-ref', 'HEAD']).out;
@@ -67,7 +76,11 @@ function branchMerged(root, name, rec, baseline = {}) {
     const targetTip = tipOf(root, target);
 
     for (const tip of tips) {
-      if (!isAncestor(root, tip, target)) continue;
+      if (!isAncestor(root, tip, target)) {
+        // A squash merge: git does not call the branch merged, but everything it changed is in the target.
+        if (squashedInto(root, tip, target)) return `the changes of the branch \`${name}\` are all in \`${target === 'HEAD' ? current : target}\` (squash merge)`;
+        continue;
+      }
       // Already reachable when the rule was written: the branch has no work of its own yet.
       const fresh = base ? !isAncestor(root, tip, base) : tip !== targetTip;
       if (fresh) return `the branch \`${name}\` is merged (${short(tip)})`;

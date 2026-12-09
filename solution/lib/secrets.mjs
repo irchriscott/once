@@ -7,7 +7,7 @@
 // contains one of their values. Those values stay inside this process.
 import fs from 'node:fs';
 import path from 'node:path';
-import { readText, writeText } from './util.mjs';
+import { readText, writeText, escapeRe } from './util.mjs';
 
 const TOKEN_PATTERNS = [
   ['an API key', /\bsk-(?:ant-|proj-)?[A-Za-z0-9_-]{20,}/g],
@@ -31,17 +31,33 @@ const TOKEN_PATTERNS = [
 
 // "password is hunter2", "token: abc123", "api key = ..."
 const KEYWORD_VALUE =
-  /\b(pass(?:word|wd|phrase|code)?|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|client[ _-]?secret|credentials?)\b["'`]?\s*(?:is|was|are|=|:|=>|->)\s*["'`]?([^\s"'`,;]{6,})/gi;
+  /\b(pass(?:word|wd|phrase|code)?|pwd|secret|token|api[ _-]?key|access[ _-]?key|private[ _-]?key|client[ _-]?secret|credentials?)\b["'`]?\s*(?:is|was|are|=|:|=>|->)\s*["'`]?([^\s"'`,;]{4,})/gi;
 
 const NOT_A_VALUE =
   /^(x{3,}|\*{3,}|\.{3,}|redacted|removed|changeme|example|placeholder|your[-_]?\w*|none|null|undefined|true|false|stored|kept|required|missing|invalid|expired|rotated|needed|optional|unknown)$/i;
 
-function looksLikeCredential(v) {
+/** Could this be a value at all, rather than a reference to one, a name, a path or a piece of code? */
+function couldBeValue(v) {
   if (/^(\$|<|\[|\{|process\.env|os\.environ|env\.|import\.meta)/i.test(v)) return false; // a reference, not a value
   if (NOT_A_VALUE.test(v)) return false;
   if (/[()]/.test(v)) return false; // code, such as getToken()
   if (/^[A-Z][A-Z0-9_]*$/.test(v)) return false; // the name of an environment variable
   if (/^\.{0,2}\//.test(v) || /^\.\w/.test(v)) return false; // a path, such as .env
+  return true;
+}
+
+// Words that follow "the password is …" in a sentence about a password, not as the password itself.
+const SAID_ABOUT_IT =
+  /^(not|never|always|only|also|still|being|already|different|unique|hashed|salted|encrypted|managed|generated|provided|supplied|injected|loaded|defined|declared|configured|available|handled|shared|secret|private|public|protected|hidden|sensitive|correct|incorrect|wrong|valid|empty|blank|unset|absent|checked|compared|verified|validated|entered|typed|prompted|requested|reset|changed|updated|passed|taken|pulled|fetched|retrieved|found|located|saved|written|printed|logged|leaked|exposed|committed|pushed|something|whatever|anything|nothing|there|where|which|because|supposed|going|listed|documented|described|mentioned|given|shown|displayed|masked|deleted|cleared|created|assigned|issued|granted|revoked|disabled|enabled|allowed|forbidden|blocked|ignored|skipped|mocked|stubbed|faked|hard-?coded|case-sensitive|mandatory|temporary|permanent|simple|strong|longer|shorter|between|inside|outside|under|within|usually|normally|typically|currently|probably|likely|automatically|manually|randomly|securely|safely|per-\w+|one-time|single-use|base64\S*|bcrypt\S*|argon2\S*|sha-?\d+\S*|md5\S*)$/i;
+
+/** After "password is": any word that is not plainly part of the sentence is taken for the password (`swordfish`, `1234`). */
+function looksLikePassword(v) {
+  if (!couldBeValue(v) || SAID_ABOUT_IT.test(v)) return false;
+  return v.length >= 6 || /\d/.test(v);
+}
+
+function looksLikeCredential(v) {
+  if (v.length < 6 || !couldBeValue(v)) return false;
   const digitAndLetter = /\d/.test(v) && /[A-Za-z]/.test(v);
   const symbols = /[^A-Za-z0-9_.\/-]/.test(v) && v.length >= 8;
   const mixedCase = /[a-z][A-Z]/.test(v) && v.length >= 12;
@@ -125,18 +141,26 @@ function knownValues(root, env = process.env) {
   return values;
 }
 
+const wholeWord = (value, flags = '') => new RegExp(`(?<![A-Za-z0-9])${escapeRe(value)}(?![A-Za-z0-9])`, flags);
+
 /** Everything in `text` that looks like a secret. `match` stays inside the plugin: use kinds() for messages. */
 export function scan(text, root, env = process.env) {
   const found = [];
   if (!text) return found;
   for (const [kind, re] of TOKEN_PATTERNS) for (const m of text.matchAll(re)) found.push({ kind, match: m[0] });
   for (const m of text.matchAll(KEYWORD_VALUE)) {
-    if (looksLikeCredential(m[2])) found.push({ kind: `a ${m[1].toLowerCase()} written out`, match: m[2] });
+    const word = m[1].toLowerCase();
+    const value = m[2].replace(/[.,:;!?)\]]+$/, ''); // the full stop that ends the sentence is not part of it
+    if (looksLikeCredential(value) || (/^(pass|pwd)/.test(word) && looksLikePassword(value))) found.push({ kind: `a ${word} written out`, match: value });
   }
   for (const token of text.match(/[A-Za-z0-9_=-]{32,}/g) || []) {
     if (looksRandom(token)) found.push({ kind: 'a long random-looking string', match: token });
   }
-  for (const { value, kind } of knownValues(root, env)) if (text.includes(value)) found.push({ kind, match: value });
+  for (const { value, kind } of knownValues(root, env)) {
+    // A short value (`DB_PASSWORD=admin`) counts as a word of its own, not as part of a longer one ("administrators").
+    const whole = value.length < 8;
+    if (whole ? wholeWord(value).test(text) : text.includes(value)) found.push({ kind, match: value, whole });
+  }
   return found;
 }
 
@@ -146,7 +170,7 @@ export const kinds = (findings) => [...new Set(findings.map((f) => f.kind))];
 /** The same text with every secret-looking part replaced. */
 export function redact(text, root, env = process.env) {
   let out = String(text ?? '');
-  for (const f of scan(out, root, env)) out = out.split(f.match).join('[redacted]');
+  for (const f of scan(out, root, env)) out = f.whole ? out.replace(wholeWord(f.match, 'g'), '[redacted]') : out.split(f.match).join('[redacted]');
   return out;
 }
 

@@ -33,7 +33,8 @@ function list(root) {
       if (rec.guard.length) {
         const strikes = project.strikes[rec.slug] || 0;
         const guards = rec.guard.filter((g) => !g.error).map((g) => `${g.kind} ${g.pattern}${g.text ? ` ${g.text}` : ''}`);
-        lines.push(`  guard: ${guards.join(', ')}${rec.after.length ? `, allowed after: ${rec.after.join(' or ')}` : ''}  [${rec.strength}${strikes ? `, broken ${strikes}x` : ''}]`);
+        const first = [...rec.after, ...rec.afterEdit.filter((c) => !c.error).map((c) => c.text)];
+        lines.push(`  guard: ${guards.join(', ')}${first.length ? `, allowed after: ${first.join(' or ')}` : ''}  [${rec.strength}${strikes ? `, broken ${strikes}x` : ''}]`);
       }
       lines.push(`  ${rec.saidBy ? `said by ${rec.saidBy} on ${rec.date}` : `learned on ${rec.date}`}`);
       return lines.join('\n');

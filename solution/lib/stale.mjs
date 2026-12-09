@@ -127,7 +127,7 @@ function whereDidItGo(root, ref, renames) {
 
 /** Did this path ever exist here? Only then is "it no longer exists" worth saying. */
 function existedOnce(root, ref, inGit) {
-  if (inGit) return Boolean(git(root, ['log', '-1', '--format=%h', '--', ref]).out);
+  if (inGit) return Boolean(git(root, ['log', '-1', '--format=%h', '--', ref], { timeout: 2000 }).out);
   return ref.includes('/') && exists(root, ref.split('/')[0]);
 }
 
@@ -135,8 +135,9 @@ function existedOnce(root, ref, inGit) {
  * Instruction lines that have gone stale because the code moved:
  * paths that no longer exist, npm scripts that are gone, and record scopes that match nothing.
  */
-export function findStale(root, records = []) {
+export function findStale(root, records = [], { budgetMs = 5000 } = {}) {
   const stale = [];
+  const deadline = Date.now() + budgetMs; // asking git about a path walks its history: slow in a large repository
   const inGit = git(root, ['rev-parse', '--is-inside-work-tree']).ok;
   let renames = null;
   const seen = new Set();
@@ -148,7 +149,7 @@ export function findStale(root, records = []) {
     for (const { line, text } of instructionLines(root, file)) {
       for (const ref of pathsIn(text)) {
         const key = `${file}|${ref}`;
-        if (seen.has(key) || checked > 150) continue;
+        if (seen.has(key) || checked > 150 || Date.now() > deadline) continue;
         seen.add(key);
         if (exists(root, ref) || (dir !== '.' && exists(root, `${dir}/${ref}`))) continue;
         checked++;
@@ -185,11 +186,11 @@ export function findStale(root, records = []) {
 
   // A record whose scope or guard points at a folder that is gone can never apply again.
   for (const rec of records) {
-    const globs = [...rec.paths, ...rec.guard.filter((g) => g.kind === 'edit').map((g) => g.pattern)];
+    const globs = [...rec.paths, ...rec.guard.filter((g) => g.kind === 'edit').map((g) => g.pattern), ...(rec.afterEdit || []).filter((c) => !c.error).map((c) => c.pattern)];
     for (const glob of globs) {
       const prefix = globPrefix(glob);
       const key = `${rec.file}|${glob}`;
-      if (!prefix || seen.has(key) || exists(root, prefix)) continue;
+      if (!prefix || seen.has(key) || exists(root, prefix) || Date.now() > deadline) continue;
       if (!hasWildcard(glob) && exists(root, glob)) continue;
       seen.add(key);
       renames ||= inGit ? gitRenames(root) : new Map();

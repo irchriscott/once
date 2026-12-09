@@ -10,12 +10,14 @@
 //   stop           one last check before Claude finishes its turn
 //
 // The hooks decide when; Claude decides what to keep; this code enforces it. No network, no model calls.
+import os from 'node:os';
 import path from 'node:path';
-import { projectRoot, readText, today, git, toPosix, escapeRe } from './util.mjs';
+import { projectRoot, readText, today, git, toPosix, escapeRe, matchPath, hasWildcard } from './util.mjs';
 import { loadRecords, parseRecord, parseDraft, fileDrafts, draftSlug, validateRecord, similarRecord, recordHome, isInstructionPath, retireRecord, setStrength, describeRecord, RULES_DIR, ONCE_DIR, DRAFT_DIR } from './records.mjs';
 import { scan, kinds, sweepStore } from './secrets.mjs';
 import { endedReason, snapshotBaseline } from './probes.mjs';
-import { callTargets, guardHits, lessonHits, afterHits, commandSignature, commandHash, sameTask } from './guards.mjs';
+import { callTargets, guardHits, lessonHits, afterHits, commandSignature, commandHash, sameTask, readsOnly, runsFirstInLine, shellWrites } from './guards.mjs';
+import { marksOf, markOf, changedFirst, describeAfterEdit } from './changed.mjs';
 import { findStale, findDuplicates, overBudget, relatedLines, CLAUDE_MD_BUDGET } from './stale.mjs';
 import { readSignals } from './signals.mjs';
 import { loadSession, saveSession, pruneSessions, loadProject, saveProject, newTurn } from './state.mjs';
@@ -113,6 +115,15 @@ function staleNote(items) {
     .join('\n');
 }
 
+/** Who is at the keyboard when git has no name for them. */
+function systemUser() {
+  try {
+    return os.userInfo().username || '';
+  } catch {
+    return '';
+  }
+}
+
 // ── session-start ────────────────────────────────────────────────────────────
 
 function sessionStart(input, ctx) {
@@ -129,11 +140,13 @@ function sessionStart(input, ctx) {
     session.flagged = {};
     session.done = {};
     session.lastEdit = 0;
+  } else if (input.source === 'compact') {
+    session.surfaced = {}; // what was brought up before may have been summarised away: bring it up again at its moment
   }
   session.staleKnown = stale.map((s) => s.key);
   saveSession(ctx.root, ctx.sid, session, ctx.env);
 
-  const who = git(ctx.root, ['config', 'user.name']).out;
+  const who = git(ctx.root, ['config', 'user.name']).out || systemUser();
   const lines = [
     `[once] Project memory is on. Today is ${today(ctx.env)}${who ? `, and the person at the keyboard is ${who}` : ''}.`,
     'When the person states a decision, rule, preference or correction about this project (even in passing), or a failure shows how the project really works, keep it with the once:keep skill: one short record per subject, with why, who and when. Give anything temporary an `until:`. If a line on the same subject already exists (CLAUDE.md, .claude/rules, .claude/once), replace it; never add a second one. Never write a secret value.',
@@ -226,11 +239,27 @@ function secretMessage(where, findings) {
   ].join('\n');
 }
 
-/** For "do X before Y" rules: what has to run first. */
-const runFirst = (rec) =>
-  rec.after.length
-    ? `It is allowed once \`${rec.after.join('` or `')}\` has run successfully since the last change to the code. Run that first, then try again.`
-    : null;
+/** For "do X before Y" rules: what has to happen first (a command has run, or another file has been changed). */
+function runFirst(rec) {
+  const ran = rec.after.length ? `\`${rec.after.join('` or `')}\` has run successfully since the last change to the code` : null;
+  const files = rec.afterEdit.filter((c) => !c.error).map(describeAfterEdit);
+  if (!files.length) return ran ? `It is allowed once ${ran}. Run that first, then try again.` : null;
+  return [
+    `It is allowed once ${[ran, ...files].filter(Boolean).join(', or once ')}.`,
+    'If this task really calls for that change, make it first and then try again. Never change that file only to get past this: otherwise leave this one as it is, and tell the person why.',
+  ].join(' ');
+}
+
+/** For "only after that file was changed" rules: is this call the change the rule waits for, or has that change been made? */
+function fileFirst(rec, call, session, ctx) {
+  const conds = rec.afterEdit.filter((c) => !c.error);
+  // The file a rule waits for is never held back by that rule, and it may be changed on the same command line.
+  if (call.kind === 'edit' && conds.some((c) => matchPath(c.pattern, call.file))) return true;
+  if (call.kind === 'run' && conds.some((c) => !c.texts.length && shellWrites(call.command, c.pattern, ctx))) return true;
+  const guarded = rec.guard.find((g) => !g.error && g.kind === 'edit' && !hasWildcard(g.pattern));
+  const target = call.kind === 'edit' ? call.file : guarded ? guarded.pattern : null;
+  return changedFirst(ctx.root, rec, { marks: session.changed[rec.slug] || [], target });
+}
 
 const blockMessage = (rec, why) =>
   [
@@ -298,7 +327,8 @@ function preTool(input, ctx) {
     }
     return null; // the instruction files themselves are never guarded, so a rule can always be changed
   }
-  if (call.kind === 'run' && STORE_IN_COMMAND.test(toPosix(call.command))) {
+  // A shell command that writes to an instruction file. One that only reads (git log -- CLAUDE.md) is left alone.
+  if (call.kind === 'run' && STORE_IN_COMMAND.test(toPosix(call.command)) && !readsOnly(call.command)) {
     const found = scan(call.command, ctx.root, ctx.env);
     if (found.length) return deny(secretMessage('an instruction file', found));
   }
@@ -306,6 +336,13 @@ function preTool(input, ctx) {
 
   // 3. Guarded rules: one reminder, then a block.
   const records = loadRecords(ctx.root);
+  // An edit to a file some rule is waiting for ("only after that file was changed"): note what it will settle.
+  const settles = marksOf(records, call);
+  if (Object.keys(settles).length) {
+    const notes = loadSession(ctx.root, ctx.sid, ctx.env);
+    notes.pending[call.file] = settles;
+    saveSession(ctx.root, ctx.sid, notes, ctx.env);
+  }
   const hits = guardHits(records, call, ctx);
   const lessons = lessonHits(records, call);
   if (!hits.length && !lessons.length) return null;
@@ -314,13 +351,20 @@ function preTool(input, ctx) {
   const project = loadProject(ctx.root);
   const over = (rec) => {
     const reason = rec.until.length ? endedReason(ctx.root, rec, project, ctx.env) : null;
-    if (reason) retireRecord(ctx.root, rec, reason, ctx.env);
+    if (reason) {
+      retireRecord(ctx.root, rec, reason, ctx.env);
+      delete project.strikes[rec.slug];
+      delete project.baselines[rec.slug];
+      saveProject(ctx.root, project);
+    }
     return reason;
   };
 
   for (const rec of hits) {
     if (over(rec)) continue; // its time was up: the rule is gone, the action is fine
     if (rec.after.length && (session.done[rec.slug] || 0) > (session.lastEdit || 0)) continue; // what it needed first has run
+    if (rec.after.length && call.kind === 'run' && runsFirstInLine(rec, call.command)) continue; // `npm run lint && git commit`
+    if (rec.afterEdit.length && fileFirst(rec, call, session, ctx)) continue; // the file it depends on was changed first
     if (rec.strength === 'block') return deny(blockMessage(rec, 'This rule is set to block.'));
     if (session.turn.passed[rec.slug]) continue; // already let through in this turn
     const strikes = project.strikes[rec.slug] || 0;
@@ -363,6 +407,13 @@ function postTool(input, ctx) {
   const session = loadSession(ctx.root, ctx.sid, ctx.env);
   const notes = [];
   let notice = null;
+  const settle = (slug, marks) => (session.changed[slug] = [...new Set([...(session.changed[slug] || []), ...marks])]);
+
+  // An edit some rule was waiting for has gone through: that file counts as changed for the rest of this conversation.
+  if (call.kind === 'edit' && call.file && session.pending[call.file]) {
+    for (const [slug, marks] of Object.entries(session.pending[call.file])) settle(slug, marks);
+    delete session.pending[call.file];
+  }
 
   if (call.kind === 'edit' && call.file && call.file.startsWith(`${DRAFT_DIR}/`)) {
     const filed = fileWaiting(ctx, session);
@@ -400,11 +451,32 @@ function postTool(input, ctx) {
 
   if (call.kind === 'run') {
     // A command that a guarded action was waiting for ("lint before you commit") has now run.
-    for (const rec of afterHits(loadRecords(ctx.root), call)) session.done[rec.slug] = Date.now();
+    const records = loadRecords(ctx.root);
+    for (const rec of afterHits(records, call)) session.done[rec.slug] = Date.now();
+    // The same for a file a rule was waiting for, changed from the shell (`sed -i`, a redirect).
+    for (const rec of records) {
+      for (const cond of rec.afterEdit) if (!cond.error && shellWrites(call.command, cond.pattern, ctx)) settle(rec.slug, [markOf(cond)]);
+    }
 
     // A command that worked, after one for the same task failed: probably how the project really works.
     const hash = commandHash(call.command);
+    // The very command that failed, passing now: that failure is settled, and so are other tries of the same command.
+    const again = session.failures.find((f) => f.hash === hash);
+    if (again) session.failures = session.failures.filter((f) => f !== again && f.signature !== again.signature);
     const failed = session.failures.find((f) => !f.nudged && f.hash !== hash && sameTask(f.signature, call.command));
+    if (again) {
+      // Nothing in the code changed, but other commands ran in between: a step was missing (start the database, install first).
+      if (!again.nudged && again.between?.length && (session.lastEdit || 0) < (again.at || 0)) {
+        notes.push(
+          `[once] \`${again.signature}\` failed earlier and passes now, after ${again.between.map((s) => `\`${s}\``).join(', ')} ran in between. If that step is needed every time (not a one-off), keep it with the once:keep skill as a record with \`when: run ${again.signature}\`, so the next session does not fail the same way.`,
+        );
+      }
+    } else if (!failed && !readsOnly(call.command)) {
+      const step = commandSignature(call.command);
+      for (const f of session.failures) {
+        if (step && !f.nudged && step !== f.signature) f.between = [...new Set([...(f.between || []), step])].slice(-3);
+      }
+    }
     if (failed) {
       failed.nudged = true;
       const different = commandSignature(call.command) !== failed.signature;
@@ -455,9 +527,10 @@ function looksFailed(response) {
 
 function noteFailure(ctx, session, command) {
   const signature = commandSignature(command);
-  if (!signature) return null;
+  // The name is kept on disk, so it must be a name: anything secret-looking in it and nothing is noted.
+  if (!signature || scan(signature, ctx.root, ctx.env).length) return null;
   const hash = commandHash(command);
-  if (!session.failures.some((f) => f.hash === hash)) session.failures.push({ signature, hash, nudged: false });
+  if (!session.failures.some((f) => f.hash === hash)) session.failures.push({ signature, hash, nudged: false, at: Date.now(), between: [] });
   session.failures = session.failures.slice(-20);
 
   // The same command failing in session after session is an instruction waiting to be written.

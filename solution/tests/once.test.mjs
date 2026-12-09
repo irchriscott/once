@@ -1,5 +1,5 @@
 // Runs every hook the way Claude Code does: `node hooks/once.mjs <event>` with JSON on stdin,
-// against a throwaway git project.   Run with:  node --test solution/tests/
+// against a throwaway git project.   Run with:  node --test solution/tests/once.test.mjs
 //
 // The fake secrets below are put together at run time, so this file holds nothing that looks like one.
 import { test } from 'node:test';
@@ -97,6 +97,15 @@ test('a password written out in words is refused; saying where it lives is fine'
   const p = project();
   assert.ok(denied(p.edit('CLAUDE.md', 'The staging password is hunter2 for now.\n')));
   assert.equal(p.edit('CLAUDE.md', 'The staging password is in `.env` as STAGING_PASSWORD.\n'), null);
+  // A password made of an ordinary word, or a short one with a digit, is still a password.
+  assert.ok(denied(p.edit('CLAUDE.md', 'The admin password is swordfish.\n')));
+  assert.ok(denied(p.edit('.once/admin-login.md', record({ rule: 'Log in to the admin panel with password: r00t', why: 'the seed script creates that account.' }))));
+  for (const fine of [
+    'The admin password is different on staging and is rotated monthly.',
+    'The password is always hashed with bcrypt before it is stored.',
+    'Password: required, at least 12 characters.',
+    'Passwords are never logged. The reset token is refreshed every hour.',
+  ]) assert.equal(p.edit('CLAUDE.md', `${fine}\n`), null, fine);
 });
 
 test('a secret that got into the store another way is replaced at the end of the turn', () => {
@@ -569,4 +578,275 @@ test('once something was kept in the turn, the last check stays quiet', () => {
   p.hook('prompt', { prompt: 'from now on we use pnpm, never npm' });
   p.keep('.claude/rules/once/package-manager.md', record({ rule: 'Use pnpm, never npm.', why: 'the lockfile is pnpm-lock.yaml.' }));
   assert.equal(p.hook('stop', {}), null);
+});
+
+// ── edge cases ───────────────────────────────────────────────────────────────
+
+const STAY_OUT = record({
+  meta: 'paths:\n  - "src/pricing/**"\nguard:\n  - edit src/pricing/**\nstrength: block',
+  rule: 'Leave the pricing page alone.',
+  why: 'legal signed off this exact text.',
+});
+const NO_NPM = record({ meta: 'guard:\n  - run npm install\nstrength: block', rule: 'Never run npm install; use pnpm install.', why: 'npm rewrites the lockfile and breaks CI.' });
+
+test('checking, staging or copying a guarded file is not editing it; changing it from the shell is', () => {
+  const p = project();
+  p.keep('.claude/rules/once/pricing-page.md', STAY_OUT);
+  const fine = [
+    'git add src/pricing/page.js && git commit -m "pricing"',
+    'npx eslint src/pricing',
+    'npm test -- src/pricing',
+    'node --test src/pricing/page.test.js',
+    'cat src/pricing/page.js > /tmp/copy.js',
+    'cp src/pricing/page.js /tmp/page.js',
+    'grep -rn price src/pricing 2>&1 | head',
+    'find src/pricing -name "*.js"',
+  ];
+  for (const command of fine) assert.equal(p.bash(command), null, command);
+  const breaks = [
+    'rm -rf src/pricing',
+    'npx eslint --fix src/pricing',
+    'find src/pricing -name "*.js" -delete',
+    'cp /tmp/page.js src/pricing/page.js',
+    'git checkout -- src/pricing/page.js',
+    'bash -c "echo 1 > src/pricing/page.js"',
+    'cat notes.txt | tee src/pricing/page.js',
+  ];
+  for (const command of breaks) assert.ok(denied(p.bash(command)), command);
+});
+
+test('a guarded command inside a commit message or a pasted file is not that command; inside a wrapper it is', () => {
+  const p = project();
+  p.keep('.claude/once/no-npm-install.md', NO_NPM);
+  assert.equal(p.bash('git commit -m "docs: use pnpm; npm install is banned"'), null);
+  assert.equal(p.bash('cat > NOTES.md <<EOF\nnpm install is not how we do it\nEOF'), null);
+  assert.ok(denied(p.bash('bash -c "cd web && npm install"')));
+  assert.ok(denied(p.bash('echo "$(npm install)"')));
+  assert.ok(denied(p.bash('if true; then npm install; fi')));
+});
+
+test('"X before Y" on one line: the linter runs first, so the commit goes through', () => {
+  const p = project();
+  p.keep('.claude/once/lint-before-commit.md', record({ meta: 'guard:\n  - run git commit\nafter: npm run lint\nstrength: block', rule: 'Run the linter before every commit.', why: 'CI rejects unlinted commits.' }));
+  assert.equal(p.bash('npm run lint && git commit -m "wip"'), null);
+  assert.ok(denied(p.bash('git commit -m "wip" && npm run lint')), 'the wrong way round');
+});
+
+test('a project reached through a symlink is the same project', { skip: process.platform === 'win32' }, () => {
+  const p = project();
+  p.keep('.claude/rules/once/pricing-page.md', STAY_OUT);
+  const link = `${p.root}-link`;
+  fs.symlinkSync(p.root, link);
+  const viaLink = { tool_name: 'Write', tool_input: { file_path: path.join(link, 'src/pricing/page.js'), content: 'export const price = 2;\n' } };
+  assert.ok(denied(p.hook('pre-tool', viaLink)), 'the file is named through the link');
+  const viaReal = { tool_name: 'Write', tool_input: { file_path: path.join(p.root, 'src/pricing/page.js'), content: 'export const price = 2;\n' } };
+  assert.ok(denied(p.hook('pre-tool', { cwd: link, ...viaReal })), 'the project is named through the link');
+  assert.ok(denied(p.bash(`echo 2 > ${link}/src/pricing/page.js`)));
+});
+
+test('a request worded as a question, or a decision in other words, still gets the nudge', () => {
+  const p = project();
+  const said = [
+    'can you leave the pricing page alone until the redesign is merged?',
+    "let's use zod for validation",
+    'Remember: the API tests need the docker stack running',
+    'Use date-fns, not moment',
+    'Only edit src/checkout/receipt.js after VAT_RATE in src/checkout/rates.js has been changed',
+    "don't update the client unless the schema changed",
+    'The receipt may only be edited if the rates file was changed',
+  ];
+  for (const prompt of said) assert.match(added(p.hook('prompt', { prompt })), /may hold something to keep/, prompt);
+  for (const prompt of ['what did we decide about the date library?', "ok let's use it then", 'I only changed the header. Change the note on the receipt, only that file.']) {
+    assert.equal(p.hook('prompt', { prompt }), null, prompt);
+  }
+
+  p.keep('.once/pricing-freeze.md', FREEZE);
+  const out = added(p.hook('prompt', { prompt: "that's merged now, go ahead with the pricing copy" }));
+  assert.match(out, /end condition of a kept rule is met/);
+  assert.match(out, /pricing-freeze/);
+});
+
+test('a short .env value is refused as a word of its own, not inside other words', () => {
+  const p = project();
+  p.write('.env', 'DB_PASSWORD=admin\n');
+  assert.equal(p.edit('CLAUDE.md', '# Project\n\nAsk the administrators before changing roles.\n'), null);
+  const out = p.edit('CLAUDE.md', '# Project\n\nThe database login is admin.\n');
+  assert.ok(denied(out));
+  assert.match(reason(out), /the value of DB_PASSWORD from \.env/);
+});
+
+test('reading an instruction file from the shell is never refused; writing a secret-looking value to it is', () => {
+  const p = project();
+  const sha = '0123456789abcdef'.repeat(2) + '01234567';
+  assert.equal(p.bash(`git log -1 ${sha} -- CLAUDE.md`), null);
+  assert.equal(p.bash(`git show ${sha}:CLAUDE.md | head -20`), null);
+  assert.ok(denied(p.bash(`echo "built from ${sha}" >> CLAUDE.md`)));
+});
+
+test('a squash merge ends "until the branch is merged" too', () => {
+  const p = project();
+  p.keep('.claude/rules/once/pricing-freeze.md', FREEZE);
+  p.commit('keep the freeze');
+  p.sh('checkout', '-q', '-b', 'redesign');
+  p.write('src/pricing/new.js', 'export const v2 = true;\n');
+  p.commit('redesign the pricing page');
+  p.sh('checkout', '-q', 'main');
+  p.write('README.md', '# demo\n\nUnrelated work.\n');
+  p.commit('unrelated work on main');
+  p.hook('session-start', { source: 'startup' });
+  assert.ok(p.read('.claude/rules/once/pricing-freeze.md'), 'the branch has work that is not in main: still in force');
+
+  p.sh('merge', '-q', '--squash', 'redesign');
+  p.sh('commit', '-q', '-m', 'Pricing page, second version (#7)');
+  const out = p.hook('session-start', { source: 'startup' });
+  assert.equal(p.read('.claude/rules/once/pricing-freeze.md'), null);
+  assert.match(added(out), /squash merge/);
+});
+
+test('the same command passing after a missing step ran is offered as something to keep; after a code fix it is not', () => {
+  const p = project();
+  const failed = { tool_name: 'Bash', tool_input: { command: 'npm test' }, error: 'Exit code 1' };
+  const ran = (command) => p.hook('post-tool', { tool_name: 'Bash', tool_input: { command }, tool_response: {} });
+  p.hook('prompt', { prompt: 'run the tests' });
+  p.hook('tool-failed', failed);
+  assert.equal(ran('docker compose ps'), null);
+  assert.equal(ran('docker compose up -d db'), null);
+  const out = ran('npm test');
+  assert.match(added(out), /`npm test` failed earlier and passes now, after `docker compose ps`, `docker compose up` ran in between/);
+  assert.match(added(out), /when: run npm test/);
+  assert.equal(ran('pnpm test'), null, 'settled: the old failure is not brought up again');
+
+  p.hook('tool-failed', failed);
+  ran('mkdir -p tmp');
+  p.hook('post-tool', { tool_name: 'Edit', tool_input: { file_path: path.join(p.root, 'src/pricing/page.js'), old_string: '1', new_string: '2' } });
+  assert.equal(ran('npm test'), null, 'the code changed in between: that is the fix, not the other command');
+});
+
+test('after the conversation is compacted, a record comes up again at its moment', () => {
+  const p = project();
+  p.keep('.claude/once/migrations.md', record({ meta: 'when:\n  - prompt migration', rule: 'Never edit a migration that has already run; add a new one.', why: 'production has applied the old ones.' }));
+  p.hook('session-start', { source: 'startup' });
+  assert.match(added(p.hook('prompt', { prompt: 'add a migration for users' })), /Never edit a migration/);
+  assert.equal(p.hook('prompt', { prompt: 'another migration please' }), null);
+  p.hook('session-start', { source: 'compact' });
+  assert.match(added(p.hook('prompt', { prompt: 'one more migration' })), /Never edit a migration/);
+});
+
+test('the once command also runs from inside a project that is all ES modules', () => {
+  const p = project();
+  p.keep('.claude/rules/once/pricing-freeze.md', FREEZE);
+  const copy = path.join(p.root, 'vendor-plugin');
+  fs.cpSync(path.join(path.dirname(HOOK), '..'), copy, { recursive: true, filter: (src) => !src.includes(`${path.sep}tests`) });
+  p.write('package.json', JSON.stringify({ type: 'module' }));
+  const r = spawnSync('node', [path.join(copy, 'bin', 'once'), 'list'], { cwd: p.root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: p.root } });
+  assert.equal(r.stderr, '');
+  assert.match(r.stdout, /pricing-freeze/);
+});
+
+// ── files that have to stay in step ──────────────────────────────────────────
+
+const RATES = 'export const VAT_RATE = 0.21;\nexport const SHIPPING = 4.5;\nexport const round = (n) => Math.round(n * 100) / 100;\n';
+const RECEIPT = "export const note = 'incl. 21% VAT';\n";
+
+/** A project with a rates file and a receipt that repeats what the rates file says, committed together. */
+function shop(meta, rule = 'Only edit the receipt after the rates file has been changed.') {
+  const p = project();
+  p.write('src/checkout/rates.js', RATES);
+  p.write('src/checkout/receipt.js', RECEIPT);
+  p.commit('checkout');
+  p.keep('.claude/rules/once/receipt-follows-rates.md', record({ meta, rule, why: 'the receipt repeats the rates, so the two files have to stay in step.' }));
+  /** A whole edit the way Claude makes one: checked before, written, noted after. Returns the refusal, if any. */
+  const change = (file, content) => {
+    const verdict = p.edit(file, content);
+    if (verdict) return verdict;
+    p.write(file, content);
+    p.hook('post-tool', { tool_name: 'Write', tool_input: { file_path: path.join(p.root, file), content } });
+    return null;
+  };
+  return { ...p, change };
+}
+
+test('"only edit Y after X was changed": Y is held back until X changes, in this conversation, by hand or in a later commit', () => {
+  const p = shop('paths:\n  - "src/checkout/**"\nguard:\n  - edit src/checkout/**\nafter: edit src/checkout/rates.js');
+  const first = p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '19'));
+  assert.ok(denied(first));
+  assert.match(reason(first), /allowed once `src\/checkout\/rates\.js` has been changed\./);
+  assert.match(reason(first), /Never change that file only to get past this/);
+
+  assert.equal(p.change('src/checkout/rates.js', RATES.replace('0.21', '0.19')), null, 'the file the rule waits for is never held back by it');
+  assert.equal(p.change('src/checkout/receipt.js', RECEIPT.replace('21', '19')), null, 'changed in this conversation');
+
+  p.newSession('s2');
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '19%')), null, 'still uncommitted, so it counts in a new conversation too');
+
+  p.commit('VAT down to 19%');
+  p.newSession('s3');
+  assert.ok(denied(p.edit('src/checkout/receipt.js', RECEIPT)), 'committed together: the two are in step again');
+
+  p.write('src/checkout/rates.js', RATES.replace('4.5', '5'));
+  p.newSession('s4');
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT), null, 'changed by hand, outside any conversation');
+  p.commit('shipping goes up');
+  p.newSession('s5');
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT), null, 'changed in a commit after the last commit of the receipt');
+
+  const cli = path.join(path.dirname(HOOK), '..', 'bin', 'once');
+  const list = spawnSync('node', [cli, 'list'], { cwd: p.root, encoding: 'utf8', env: { ...process.env, CLAUDE_PROJECT_DIR: p.root } }).stdout;
+  assert.match(list, /guard: edit src\/checkout\/\*\*, allowed after: edit src\/checkout\/rates\.js\s+\[remind\]/);
+});
+
+test('"only when that part of X was changed": the changed lines have to mention the text', () => {
+  const p = shop('guard:\n  - edit src/checkout/receipt.js\nafter: edit src/checkout/rates.js VAT_RATE', 'Do not edit the receipt until VAT_RATE in the rates file has been changed.');
+  assert.equal(p.change('src/checkout/rates.js', RATES.replace('4.5', '5')), null);
+  const first = p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '19'));
+  assert.ok(denied(first), 'the rates file changed, but not the VAT rate');
+  assert.match(reason(first), /has been changed on a line that mentions "VAT_RATE"/);
+
+  // Claude names only the number in its edit: the whole changed line is what counts.
+  const edit = { tool_name: 'Edit', tool_input: { file_path: path.join(p.root, 'src/checkout/rates.js'), old_string: '0.21', new_string: '0.19' } };
+  assert.equal(p.hook('pre-tool', edit), null);
+  p.write('src/checkout/rates.js', RATES.replace('4.5', '5').replace('0.21', '0.19'));
+  p.hook('post-tool', edit);
+  assert.equal(p.change('src/checkout/receipt.js', RECEIPT.replace('21', '19')), null);
+
+  p.commit('VAT down to 19%');
+  p.write('src/checkout/rates.js', RATES.replace('4.5', '6').replace('0.21', '0.19'));
+  p.commit('shipping only');
+  p.newSession('s2');
+  assert.ok(denied(p.edit('src/checkout/receipt.js', RECEIPT)), 'the commit after the receipt changed shipping, not the VAT rate');
+
+  p.write('src/checkout/rates.js', RATES.replace('4.5', '6').replace('0.21', '0.2'));
+  p.commit('VAT to 20%');
+  p.newSession('s3');
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '20')), null, 'a later commit changed the line with VAT_RATE');
+});
+
+test('several texts on one line are all needed, a command can wait for a file, and it works without git', () => {
+  const p = shop('guard:\n  - edit src/checkout/receipt.js\nafter: edit src/checkout/rates.js VAT_RATE, round(');
+  p.write('src/checkout/rates.js', RATES.replace('0.21', '0.19'));
+  assert.match(reason(p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '19'))), /mentions "VAT_RATE" and "round\("/);
+  p.write('src/checkout/rates.js', RATES.replace('0.21', '0.19').replace('* 100) / 100', '* 1000) / 1000'));
+  p.newSession('s2');
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '19')), null, 'both are on changed lines now');
+  p.commit('rates');
+  p.newSession('s3');
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '19')), null, 'and both are in a commit newer than the receipt');
+
+  // "Only commit once the changelog was updated": the guarded action is a command.
+  p.keep('.claude/once/changelog-first.md', record({ meta: 'guard:\n  - run git commit\nafter: edit CHANGELOG.md', rule: 'Update the changelog before every commit.', why: 'the release notes are built from it.' }));
+  assert.match(reason(p.bash('git commit -m "wip"')), /allowed once `CHANGELOG\.md` has been changed/);
+  p.write('CHANGELOG.md', '- VAT is 19% now\n');
+  p.newSession('s4');
+  assert.equal(p.bash('git commit -m "wip"'), null);
+
+  // A record that names no file, or guards nothing, is not kept.
+  assert.match(reason(p.edit('.once/broken.md', record({ meta: 'guard:\n  - edit src/**\nafter: edit', rule: 'Edit the sources only after that file.', why: 'they have to stay in step.' }))), /is not understood/);
+  assert.match(reason(p.edit('.once/broken.md', record({ meta: 'after: edit src/checkout/rates.js', rule: 'Change the rates file first.', why: 'they have to stay in step.' }))), /only means something together with a `guard:`/);
+
+  // Without git only this conversation can say what was changed.
+  fs.rmSync(path.join(p.root, '.git'), { recursive: true, force: true });
+  p.newSession('s5');
+  assert.ok(denied(p.edit('src/checkout/receipt.js', RECEIPT)));
+  assert.equal(p.change('src/checkout/rates.js', RATES.replace('0.21', '0.2').replace('* 100) / 100', '* 10) / 10')), null);
+  assert.equal(p.edit('src/checkout/receipt.js', RECEIPT.replace('21', '20')), null);
 });

@@ -18,7 +18,7 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: ${{ matrix.node }}
-      - run: node --test solution/tests/
+      - run: node --test solution/tests/once.test.mjs
       - name: The once command is executable
         if: runner.os != 'Windows'
         run: test -x solution/bin/once

@@ -20,15 +20,38 @@ export function today(env = process.env) {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
 }
 
+/** A path with its symlinks resolved, as far as it exists: the rest (a file not written yet) is kept as it is. */
+function realPath(p) {
+  const rest = [];
+  let current = p;
+  for (let i = 0; i < 64; i++) {
+    try {
+      return path.join(fs.realpathSync(current), ...rest.reverse());
+    } catch {}
+    const parent = path.dirname(current);
+    if (parent === current) break;
+    rest.push(path.basename(current));
+    current = parent;
+  }
+  return p;
+}
+
+const outside = (rel) => rel === '..' || rel.startsWith('../') || path.isAbsolute(rel);
+
 /** A file's path relative to the project root, with forward slashes. Null when it is outside the project. */
 export function relPath(root, file, cwd = root) {
   if (!file) return null;
   let f = String(file);
   // Git Bash on Windows writes C:\Users\me as /c/Users/me.
   if (process.platform === 'win32' && /^\/[a-zA-Z]\//.test(f)) f = `${f[1]}:${f.slice(2)}`;
-  const rel = toPosix(path.relative(root, path.resolve(cwd, f)));
+  if (f === '~' || f.startsWith('~/')) return null; // the home folder, as the shell writes it
+  const abs = path.resolve(cwd, f);
+  let rel = toPosix(path.relative(root, abs));
+  // The same folder can have two names (/tmp and /private/tmp on macOS, a symlinked checkout):
+  // a file is only outside the project when it is outside under its real name too.
+  if (outside(rel)) rel = toPosix(path.relative(realPath(root), realPath(abs)));
   if (rel === '') return '.';
-  if (rel.startsWith('..') || path.isAbsolute(rel)) return null;
+  if (outside(rel)) return null;
   return rel;
 }
 
@@ -151,7 +174,8 @@ export function globToRegExp(glob) {
       i = end;
     } else re += escapeRe(c);
   }
-  return new RegExp(`^${re}$`, process.platform === 'win32' ? 'i' : '');
+  // Windows and macOS disks ignore case, so `SRC/Pricing` is the same folder as `src/pricing` there.
+  return new RegExp(`^${re}$`, process.platform === 'win32' || process.platform === 'darwin' ? 'i' : '');
 }
 
 export const hasWildcard = (glob) => /[*?{]/.test(glob);
@@ -161,7 +185,7 @@ export function matchPath(glob, rel) {
   const g = toPosix(String(glob).trim()).replace(/^\.\//, '').replace(/\/$/, '');
   if (!g || !rel) return false;
   if (globToRegExp(g).test(rel)) return true;
-  if (!hasWildcard(g)) return rel.startsWith(`${g}/`);
+  if (!hasWildcard(g)) return globToRegExp(`${g}/**`).test(rel);
   // Like .gitignore: a pattern without a slash matches the file name at any depth.
   if (!g.includes('/')) return globToRegExp(g).test(rel.split('/').pop());
   return false;
